@@ -1,0 +1,139 @@
+
+name: Build NewPipe Engine
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      EXTRACTOR_VERSION: v0.27.2
+      BUILD_TOOLS: 36.0.0
+
+    steps:
+      - name: Checkout NewPipeExtractor
+        uses: actions/checkout@v7
+        with:
+          repository: TeamNewPipe/NewPipeExtractor
+          ref: v0.27.2
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare Android SDK
+        run: |
+          sdkmanager "platforms;android-36" \
+            "build-tools;$BUILD_TOOLS"
+
+      - name: Compile extractor and collect dependencies
+        run: |
+          cat > /tmp/engine.init.gradle <<'EOF'
+          gradle.projectsEvaluated {
+              def p = gradle.rootProject.project(':extractor')
+              p.tasks.register('stageDexInputs', Sync) {
+                  from(p.tasks.named('jar'))
+                  from(p.configurations.getByName('runtimeClasspath'))
+                  duplicatesStrategy = DuplicatesStrategy.FAIL
+                  into(p.layout.buildDirectory.dir('dex-inputs'))
+              }
+          }
+          EOF
+
+          chmod +x gradlew
+          ./gradlew --no-daemon \
+            -I /tmp/engine.init.gradle \
+            :extractor:stageDexInputs
+
+      - name: Convert to Android DEX
+        run: |
+          mkdir -p dex-output output
+
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/d8" \
+            --release \
+            --min-api 26 \
+            --lib "$ANDROID_HOME/platforms/android-36/android.jar" \
+            --output dex-output \
+            extractor/build/dex-inputs/*.jar
+
+          test -s dex-output/classes.dex
+
+      - name: Package engine and resources
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import zipfile
+
+          version = os.environ["EXTRACTOR_VERSION"]
+          target = pathlib.Path(
+              f"output/newpipe-engine-{version}.jar"
+          )
+
+          resources = {}
+
+          for jar in sorted(
+              pathlib.Path("extractor/build/dex-inputs").glob("*.jar")
+          ):
+              with zipfile.ZipFile(jar) as source:
+                  for entry in source.infolist():
+                      name = entry.filename
+                      upper = name.upper()
+
+                      if entry.is_dir() or name.endswith(".class"):
+                          continue
+                      if upper == "META-INF/MANIFEST.MF":
+                          continue
+                      if upper.startswith("META-INF/") and upper.endswith(
+                          (".SF", ".RSA", ".DSA", ".EC")
+                      ):
+                          continue
+
+                      data = source.read(entry)
+
+                      if name not in resources:
+                          resources[name] = data
+                      elif resources[name] == data:
+                          continue
+                      elif name.startswith("META-INF/services/"):
+                          resources[name] += b"\n" + data
+                      elif "LICENSE" in upper or "NOTICE" in upper:
+                          resources[
+                              f"META-INF/notices/{jar.stem}/{name}"
+                          ] = data
+                      else:
+                          raise RuntimeError(
+                              f"Conflicting resource: {name}"
+                          )
+
+          with zipfile.ZipFile(
+              target, "w", zipfile.ZIP_DEFLATED
+          ) as output:
+              for dex in sorted(pathlib.Path("dex-output").glob("*.dex")):
+                  output.write(dex, dex.name)
+              for name, data in sorted(resources.items()):
+                  output.writestr(name, data)
+
+          print(f"Created {target}: {target.stat().st_size} bytes")
+          PY
+
+          git rev-parse HEAD > output/upstream-commit.txt
+
+          cd output
+          sha256sum *.jar > SHA256SUMS
+
+      - name: Upload engine artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: newpipe-engine
+          path: output/
+          if-no-files-found: error
