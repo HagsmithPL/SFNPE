@@ -31,9 +31,9 @@ jobs:
           java-version: '17'
 
       - name: Prepare Android SDK
-        run: |
-          sdkmanager "platforms;android-36" \
-            "build-tools;$BUILD_TOOLS"
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0'
 
       - name: Compile extractor and collect dependencies
         run: |
