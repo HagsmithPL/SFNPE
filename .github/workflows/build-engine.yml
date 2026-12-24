@@ -1,94 +1,216 @@
-
 name: Build NewPipe Engine
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
 
 permissions:
   contents: read
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+concurrency:
+  group: newpipe-engine-release
+  cancel-in-progress: false
 
-    env:
-      EXTRACTOR_VERSION: v0.27.2
-      BUILD_TOOLS: 36.0.0
+jobs:
+  check:
+    if: github.repository == 'HagsmithPL/SFNPE' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.upstream.outputs.version }}
+      commit: ${{ steps.upstream.outputs.commit }}
+      needed: ${{ steps.upstream.outputs.needed }}
 
     steps:
-      - name: Checkout NewPipeExtractor
-        uses: actions/checkout@v7
+      - name: Find latest stable upstream release
+        id: upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream=TeamNewPipe/NewPipeExtractor
+          version="$(gh api "repos/$upstream/releases/latest" --jq '.tag_name')"
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Unexpected upstream release tag: $version" >&2
+            exit 1
+          }
+
+          commit="$(gh api "repos/$upstream/commits/$version" --jq '.sha')"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || exit 1
+
+          # Never overwrite published releases or promote an older version.
+          published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+
+          needed=true
+          if grep -Fxq "$version" <<< "$published"; then
+            needed=false
+          else
+            newest="$(printf '%s\n%s\n' "$published" "$version" |
+              grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+            if [[ "$newest" != "$version" ]]; then
+              needed=false
+            fi
+          fi
+
+          printf 'version=%s\ncommit=%s\nneeded=%s\n' \
+            "$version" "$commit" "$needed" >> "$GITHUB_OUTPUT"
+          echo "Upstream: $version ($commit); build needed: $needed"
+
+  build:
+    needs: check
+    if: needs.check.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      EXTRACTOR_VERSION: ${{ needs.check.outputs.version }}
+      UPSTREAM_COMMIT: ${{ needs.check.outputs.commit }}
+      BUILD_TOOLS: '36.0.0'
+
+    steps:
+      # The upstream build never receives the signing key or a write token.
+      - name: Checkout exact upstream commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: TeamNewPipe/NewPipeExtractor
-          ref: v0.27.2
+          ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
 
+      - name: Prepare upstream source archive
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_COMMIT"
+          mkdir -p output
+          git archive --format=tar.gz \
+            --prefix="NewPipeExtractor-$EXTRACTOR_VERSION/" \
+            --output=output/upstream-source.tar.gz "$UPSTREAM_COMMIT"
+
       - name: Set up Java
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Prepare Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: 'platforms;android-36 build-tools;36.0.0'
 
       - name: Compile extractor and collect dependencies
+        shell: bash
         run: |
           cat > /tmp/engine.init.gradle <<'EOF'
+          import org.gradle.api.attributes.Category
+          import org.gradle.api.attributes.DocsType
+          import org.gradle.api.attributes.Usage
+          import org.gradle.api.attributes.Bundling
+          import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+
           gradle.projectsEvaluated {
               def p = gradle.rootProject.project(':extractor')
+              def runtime = p.configurations.getByName('runtimeClasspath')
+
               p.tasks.register('stageDexInputs', Sync) {
                   from(p.tasks.named('jar'))
-                  from(p.configurations.getByName('runtimeClasspath'))
+                  from(runtime)
                   duplicatesStrategy = DuplicatesStrategy.FAIL
                   into(p.layout.buildDirectory.dir('dex-inputs'))
+              }
+
+              // Record the selected dependency coordinates and collect
+              // the source JARs published by the dependency authors.
+              p.tasks.register('stageDependencySources') {
+                  doLast {
+                      def dir = p.layout.buildDirectory.dir('dependency-sources').get().asFile
+                      dir.mkdirs()
+                      def components = runtime.incoming.resolutionResult.allComponents
+                          .collect { it.id }
+                          .findAll { it instanceof ModuleComponentIdentifier }
+                          .collect { it.displayName }
+                          .sort()
+                      new File(dir, 'resolved-dependencies.txt').text = components.join('\n') + '\n'
+
+                      def sources = runtime.incoming.artifactView {
+                          withVariantReselection()
+                          lenient = true
+                          componentFilter { it instanceof ModuleComponentIdentifier }
+                          attributes {
+                              attribute(Usage.USAGE_ATTRIBUTE, p.objects.named(Usage, Usage.JAVA_RUNTIME))
+                              attribute(Category.CATEGORY_ATTRIBUTE, p.objects.named(Category, Category.DOCUMENTATION))
+                              attribute(Bundling.BUNDLING_ATTRIBUTE, p.objects.named(Bundling, Bundling.EXTERNAL))
+                              attribute(DocsType.DOCS_TYPE_ATTRIBUTE, p.objects.named(DocsType, DocsType.SOURCES))
+                          }
+                      }.artifacts
+
+                      def found = [] as Set
+                      sources.artifacts.each { artifact ->
+                          def id = artifact.id.componentIdentifier
+                          found.add(id.displayName)
+                          p.copy {
+                              from(artifact.file)
+                              into(new File(dir, "${id.group}/${id.module}/${id.version}"))
+                          }
+                      }
+                      new File(dir, 'missing-source-artifacts.txt').text =
+                          components.findAll { !found.contains(it) }.join('\n') + '\n'
+                  }
               }
           }
           EOF
 
           chmod +x gradlew
-          ./gradlew --no-daemon \
-            -I /tmp/engine.init.gradle \
-            :extractor:stageDexInputs
+          ./gradlew --no-daemon --no-configuration-cache -I /tmp/engine.init.gradle \
+            :extractor:stageDexInputs :extractor:stageDependencySources
+
+          tar -czf output/dependency-sources.tar.gz \
+            -C extractor/build dependency-sources
 
       - name: Convert to Android DEX
+        shell: bash
         run: |
-          mkdir -p dex-output output
+          mkdir -p dex-output
+          shopt -s nullglob
+          inputs=(extractor/build/dex-inputs/*.jar)
+          (( ${#inputs[@]} > 0 ))
+          for file in extractor/build/dex-inputs/*; do
+            [[ -f "$file" && "$file" == *.jar ]] || {
+              echo "Unexpected non-JAR runtime input: $file" >&2
+              exit 1
+            }
+          done
 
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/d8" \
             --release \
             --min-api 26 \
             --lib "$ANDROID_HOME/platforms/android-36/android.jar" \
             --output dex-output \
-            extractor/build/dex-inputs/*.jar
+            "${inputs[@]}"
 
           test -s dex-output/classes.dex
 
-      - name: Package engine and resources
+      - name: Package DEX and resources
+        shell: bash
         run: |
           python3 - <<'PY'
           import os
           import pathlib
           import zipfile
 
-          version = os.environ["EXTRACTOR_VERSION"]
           target = pathlib.Path(
-              f"output/newpipe-engine-{version}.jar"
+              f"output/newpipe-engine-{os.environ['EXTRACTOR_VERSION']}.jar"
           )
-
           resources = {}
+          dex_files = sorted(pathlib.Path("dex-output").glob("*.dex"))
 
-          for jar in sorted(
-              pathlib.Path("extractor/build/dex-inputs").glob("*.jar")
-          ):
+          for jar in sorted(pathlib.Path("extractor/build/dex-inputs").glob("*.jar")):
               with zipfile.ZipFile(jar) as source:
                   for entry in source.infolist():
                       name = entry.filename
                       upper = name.upper()
-
                       if entry.is_dir() or name.endswith(".class"):
                           continue
                       if upper == "META-INF/MANIFEST.MF":
@@ -99,7 +221,6 @@ jobs:
                           continue
 
                       data = source.read(entry)
-
                       if name not in resources:
                           resources[name] = data
                       elif resources[name] == data:
@@ -107,18 +228,12 @@ jobs:
                       elif name.startswith("META-INF/services/"):
                           resources[name] += b"\n" + data
                       elif "LICENSE" in upper or "NOTICE" in upper:
-                          resources[
-                              f"META-INF/notices/{jar.stem}/{name}"
-                          ] = data
+                          resources[f"META-INF/notices/{jar.stem}/{name}"] = data
                       else:
-                          raise RuntimeError(
-                              f"Conflicting resource: {name}"
-                          )
+                          raise RuntimeError(f"Conflicting resource: {name}")
 
-          with zipfile.ZipFile(
-              target, "w", zipfile.ZIP_DEFLATED
-          ) as output:
-              for dex in sorted(pathlib.Path("dex-output").glob("*.dex")):
+          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as output:
+              for dex in dex_files:
                   output.write(dex, dex.name)
               for name, data in sorted(resources.items()):
                   output.writestr(name, data)
@@ -126,14 +241,194 @@ jobs:
           print(f"Created {target}: {target.stat().st_size} bytes")
           PY
 
-          git rev-parse HEAD > output/upstream-commit.txt
-
-          cd output
-          sha256sum *.jar > SHA256SUMS
-
-      - name: Upload engine artifact
-        uses: actions/upload-artifact@v7
+      - name: Transfer unsigned build to separate publishing job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: newpipe-engine
-          path: output/
+          name: unsigned-newpipe-engine
+          path: |
+            output/newpipe-engine-*.jar
+            output/upstream-source.tar.gz
+            output/dependency-sources.tar.gz
           if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [check, build]
+    if: needs.check.outputs.needed == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      EXTRACTOR_VERSION: ${{ needs.check.outputs.version }}
+      UPSTREAM_COMMIT: ${{ needs.check.outputs.commit }}
+
+    steps:
+      # Fresh runner: do not check out or execute the upstream project.
+      - name: Download unsigned build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-newpipe-engine
+          path: incoming
+
+      - name: Validate engine and create update manifest
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import shutil
+          import struct
+          import zipfile
+          import zlib
+
+          version = os.environ["EXTRACTOR_VERSION"]
+          commit = os.environ["UPSTREAM_COMMIT"]
+          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version)
+          assert re.fullmatch(r"[0-9a-f]{40}", commit)
+
+          name = f"newpipe-engine-{version}.jar"
+          expected = (name, "upstream-source.tar.gz", "dependency-sources.tar.gz")
+          source = pathlib.Path("incoming")
+          release = pathlib.Path("release")
+          release.mkdir()
+
+          assert set(p.name for p in source.iterdir()) == set(expected)
+          for filename in expected:
+              p = source / filename
+              assert p.is_file() and not p.is_symlink() and p.stat().st_size > 0
+              shutil.copyfile(p, release / filename)
+
+          jar = release / name
+          classes = set()
+
+          with zipfile.ZipFile(jar) as archive:
+              assert archive.testzip() is None, "Corrupt JAR"
+              entries = archive.namelist()
+              assert len(entries) == len(set(entries)), "Duplicate entries"
+              assert "classes.dex" in entries, "Missing classes.dex"
+              assert not any(n.endswith(".class") for n in entries)
+
+              for entry in entries:
+                  if not re.fullmatch(r"classes(?:[2-9][0-9]*|1[0-9]+)?\.dex", entry):
+                      continue
+                  dex = archive.read(entry)
+                  u32 = lambda offset: struct.unpack_from("<I", dex, offset)[0]
+
+                  assert len(dex) >= 112
+                  assert dex[:8] in (b"dex\n035\x00", b"dex\n037\x00", b"dex\n038\x00")
+                  assert u32(32) == len(dex)
+                  assert u32(8) == zlib.adler32(dex[12:])
+                  assert dex[12:32] == hashlib.sha1(dex[32:]).digest()
+
+                  string_ids, type_ids = u32(60), u32(68)
+                  size, offset = u32(96), u32(100)
+                  for i in range(size):
+                      type_idx = u32(offset + i * 32)
+                      string_idx = u32(type_ids + type_idx * 4)
+                      pos = u32(string_ids + string_idx * 4)
+                      while dex[pos] & 0x80:
+                          pos += 1
+                      pos += 1
+                      end = dex.index(0, pos)
+                      classes.add(dex[pos:end].decode("utf-8", errors="replace"))
+
+          prefix = "Lorg/schabi/newpipe/extractor/"
+          required = {
+              prefix + suffix for suffix in (
+                  "NewPipe;", "ServiceList;", "downloader/Downloader;",
+                  "stream/StreamInfo;", "services/youtube/YoutubeService;"
+              )
+          }
+          assert required <= classes, f"Missing extractor classes: {required - classes}"
+
+          digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+          manifest = {
+              "schema": 1,
+              "engine": "newpipe-extractor",
+              "version": version,
+              "upstream_commit": commit,
+              "workflow_commit": os.environ["GITHUB_SHA"],
+              "min_android_api": 26,
+              "filename": name,
+              "size_bytes": jar.stat().st_size,
+              "sha256": digest,
+          }
+
+          (release / "manifest.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          (release / "SHA256SUMS").write_text(f"{digest}  {name}\n", encoding="ascii")
+          (release / "upstream-commit.txt").write_text(commit + "\n", encoding="ascii")
+          print(f"Validated {len(classes)} unique DEX class definitions")
+          PY
+
+      - name: Sign the exact manifest bytes
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.esk }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY"
+          umask 077
+          keydir="$(mktemp -d)"
+          trap 'rm -rf "$keydir"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$keydir/private.pem"
+          unset SIGNING_KEY
+
+          openssl dgst -sha256 -sign "$keydir/private.pem" \
+            -out release/manifest.sig release/manifest.json
+
+          openssl pkey -in "$keydir/private.pem" -pubout \
+            -out "$keydir/public.pem"
+          openssl dgst -sha256 -verify "$keydir/public.pem" \
+            -signature release/manifest.sig release/manifest.json
+
+          echo "Public-key fingerprint (SHA-256 of PEM):"
+          sha256sum "$keydir/public.pem"
+
+      - name: Publish completed release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$EXTRACTOR_VERSION"
+
+          # Resume a draft left by an interrupted upload, but never mutate
+          # or replace an already published engine release.
+          draft="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$version\") | .draft")"
+
+          case "$draft" in
+            false)
+              echo "Already published: $version"
+              exit 0
+              ;;
+            true)
+              echo "Resuming draft: $version"
+              ;;
+            '')
+              gh release create "$version" --repo "$GITHUB_REPOSITORY" \
+                --draft --target "$GITHUB_SHA" \
+                --title "NewPipe Engine $version" \
+                --notes "Automated Android DEX build of TeamNewPipe/NewPipeExtractor $version. Upstream commit: $UPSTREAM_COMMIT. Source: https://github.com/TeamNewPipe/NewPipeExtractor/tree/$UPSTREAM_COMMIT . Build: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA . Verify manifest.sig using the independently trusted SubDroid public key."
+              ;;
+            *)
+              echo "Unexpected release state" >&2
+              exit 1
+              ;;
+          esac
+
+          gh release upload "$version" --repo "$GITHUB_REPOSITORY" --clobber \
+            "release/newpipe-engine-$version.jar" \
+            release/manifest.json release/manifest.sig \
+            release/SHA256SUMS release/upstream-commit.txt \
+            release/upstream-source.tar.gz release/dependency-sources.tar.gz
+
+          gh release edit "$version" --repo "$GITHUB_REPOSITORY" \
+            --draft=false --latest
