@@ -1,4 +1,4 @@
-name: Build NewPipe Engine
+name: SFNPE
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: newpipe-engine-release
+  group: sfnpe
   cancel-in-progress: false
 
 jobs:
@@ -23,7 +23,7 @@ jobs:
       needed: ${{ steps.upstream.outputs.needed }}
 
     steps:
-      - name: Find latest stable upstream release
+      - name: Check
         id: upstream
         shell: bash
         env:
@@ -72,35 +72,34 @@ jobs:
       BUILD_TOOLS: '36.0.0'
 
     steps:
-      # The upstream build never receives the signing key or a write token.
-      - name: Checkout exact upstream commit
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: TeamNewPipe/NewPipeExtractor
           ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
 
-      - name: Prepare upstream source archive
+      - name: Src
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$UPSTREAM_COMMIT"
           mkdir -p output
           git archive --format=tar.gz \
             --prefix="NewPipeExtractor-$EXTRACTOR_VERSION/" \
-            --output=output/upstream-source.tar.gz "$UPSTREAM_COMMIT"
+            --output=output/src.tgz "$UPSTREAM_COMMIT"
 
-      - name: Set up Java
+      - name: JDK
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Prepare Android SDK
+      - name: SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: 'platforms;android-36 build-tools;36.0.0'
 
-      - name: Compile extractor and collect dependencies
+      - name: Build
         shell: bash
         run: |
           cat > /tmp/engine.init.gradle <<'EOF'
@@ -166,10 +165,10 @@ jobs:
           ./gradlew --no-daemon --no-configuration-cache -I /tmp/engine.init.gradle \
             :extractor:stageDexInputs :extractor:stageDependencySources
 
-          tar -czf output/dependency-sources.tar.gz \
+          tar -czf output/dep.tgz \
             -C extractor/build dependency-sources
 
-      - name: Convert to Android DEX
+      - name: DEX
         shell: bash
         run: |
           mkdir -p dex-output
@@ -192,17 +191,14 @@ jobs:
 
           test -s dex-output/classes.dex
 
-      - name: Package DEX and resources
+      - name: Pack
         shell: bash
         run: |
           python3 - <<'PY'
-          import os
           import pathlib
           import zipfile
 
-          target = pathlib.Path(
-              f"output/newpipe-engine-{os.environ['EXTRACTOR_VERSION']}.jar"
-          )
+          target = pathlib.Path("output/sf.jar")
           resources = {}
           dex_files = sorted(pathlib.Path("dex-output").glob("*.dex"))
 
@@ -241,14 +237,14 @@ jobs:
           print(f"Created {target}: {target.stat().st_size} bytes")
           PY
 
-      - name: Transfer unsigned build to separate publishing job
+      - name: Upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unsigned-newpipe-engine
+          name: pkg
           path: |
-            output/newpipe-engine-*.jar
-            output/upstream-source.tar.gz
-            output/dependency-sources.tar.gz
+            output/sf.jar
+            output/src.tgz
+            output/dep.tgz
           if-no-files-found: error
           retention-days: 7
 
@@ -264,14 +260,13 @@ jobs:
       UPSTREAM_COMMIT: ${{ needs.check.outputs.commit }}
 
     steps:
-      # Fresh runner: do not check out or execute the upstream project.
-      - name: Download unsigned build
+      - name: Download
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unsigned-newpipe-engine
+          name: pkg
           path: incoming
 
-      - name: Validate engine and create update manifest
+      - name: Validate
         shell: bash
         run: |
           python3 - <<'PY'
@@ -290,8 +285,8 @@ jobs:
           assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version)
           assert re.fullmatch(r"[0-9a-f]{40}", commit)
 
-          name = f"newpipe-engine-{version}.jar"
-          expected = (name, "upstream-source.tar.gz", "dependency-sources.tar.gz")
+          name = "sf.jar"
+          expected = (name, "src.tgz", "dep.tgz")
           source = pathlib.Path("incoming")
           release = pathlib.Path("release")
           release.mkdir()
@@ -348,7 +343,7 @@ jobs:
           digest = hashlib.sha256(jar.read_bytes()).hexdigest()
           manifest = {
               "schema": 1,
-              "engine": "newpipe-extractor",
+              "engine": "sfnpe",
               "version": version,
               "upstream_commit": commit,
               "workflow_commit": os.environ["GITHUB_SHA"],
@@ -358,16 +353,16 @@ jobs:
               "sha256": digest,
           }
 
-          (release / "manifest.json").write_text(
+          (release / "m.json").write_text(
               json.dumps(manifest, indent=2, sort_keys=True) + "\n",
               encoding="utf-8",
           )
-          (release / "SHA256SUMS").write_text(f"{digest}  {name}\n", encoding="ascii")
-          (release / "upstream-commit.txt").write_text(commit + "\n", encoding="ascii")
-          print(f"Validated {len(classes)} unique DEX class definitions")
+          (release / "sum.txt").write_text(f"{digest}  {name}\n", encoding="ascii")
+          (release / "rev.txt").write_text(commit + "\n", encoding="ascii")
+          print(f"OK: {len(classes)}")
           PY
 
-      - name: Sign the exact manifest bytes
+      - name: Sig
         shell: bash
         env:
           SIGNING_KEY: ${{ secrets.esk }}
@@ -381,17 +376,15 @@ jobs:
           unset SIGNING_KEY
 
           openssl dgst -sha256 -sign "$keydir/private.pem" \
-            -out release/manifest.sig release/manifest.json
+            -out release/m.sig release/m.json
 
           openssl pkey -in "$keydir/private.pem" -pubout \
             -out "$keydir/public.pem"
           openssl dgst -sha256 -verify "$keydir/public.pem" \
-            -signature release/manifest.sig release/manifest.json
+            -signature release/m.sig release/m.json
 
-          echo "Public-key fingerprint (SHA-256 of PEM):"
-          sha256sum "$keydir/public.pem"
 
-      - name: Publish completed release
+      - name: Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -415,8 +408,8 @@ jobs:
             '')
               gh release create "$version" --repo "$GITHUB_REPOSITORY" \
                 --draft --target "$GITHUB_SHA" \
-                --title "NewPipe Engine $version" \
-                --notes "Automated Android DEX build of TeamNewPipe/NewPipeExtractor $version. Upstream commit: $UPSTREAM_COMMIT. Source: https://github.com/TeamNewPipe/NewPipeExtractor/tree/$UPSTREAM_COMMIT . Build: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA . Verify manifest.sig using the independently trusted SubDroid public key."
+                --title "$version" \
+                --notes "Source: src.tgz, dep.tgz."
               ;;
             *)
               echo "Unexpected release state" >&2
@@ -425,10 +418,10 @@ jobs:
           esac
 
           gh release upload "$version" --repo "$GITHUB_REPOSITORY" --clobber \
-            "release/newpipe-engine-$version.jar" \
-            release/manifest.json release/manifest.sig \
-            release/SHA256SUMS release/upstream-commit.txt \
-            release/upstream-source.tar.gz release/dependency-sources.tar.gz
+            release/sf.jar \
+            release/m.json release/m.sig \
+            release/sum.txt release/rev.txt \
+            release/src.tgz release/dep.tgz
 
           gh release edit "$version" --repo "$GITHUB_REPOSITORY" \
             --draft=false --latest
